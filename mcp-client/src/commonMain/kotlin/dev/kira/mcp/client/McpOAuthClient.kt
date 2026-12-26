@@ -7,7 +7,7 @@ import dev.kira.security.net.EgressPurpose
 import dev.kira.security.net.Origin
 import dev.kira.mcp.core.toMcpError
 import dev.kira.mcp.core.McpPkce
-import dev.kira.mcp.core.McpMcpPkceSession
+import dev.kira.mcp.core.McpPkceSession
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.forms.FormDataContent
 import io.ktor.client.request.prepareGet
