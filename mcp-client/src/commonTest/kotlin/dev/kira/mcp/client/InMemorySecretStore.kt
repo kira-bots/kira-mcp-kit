@@ -16,5 +16,6 @@ internal class InMemorySecretStore : SecretStore {
         map.remove(ref)
     }
 
-    override suspend fun list(): Set<SecretRef> = map.keys.toSet()
+    override suspend fun list(prefix: String): List<SecretRef> =
+        map.keys.filter { it.value.startsWith(prefix) }
 }
