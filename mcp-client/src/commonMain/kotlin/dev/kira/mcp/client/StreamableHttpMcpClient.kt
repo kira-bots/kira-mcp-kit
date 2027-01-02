@@ -16,6 +16,7 @@ import dev.kira.mcp.core.McpToolSpec
 import dev.kira.mcp.core.McpTransportKind
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.timeout
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
@@ -30,12 +31,14 @@ import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlin.time.Duration.Companion.milliseconds
 
 /**
  * MCP Streamable HTTP (`2025-11-25`, negotiating down to `2024-11-05`) client routed strictly through [EgressBroker] (T-R1-MCP-01, ADR-018, Issue #27).
@@ -71,12 +74,14 @@ class StreamableHttpMcpClient(
     override val supportsStdio: Boolean get() = stdioFallback?.supportsStdio == true
 
     override fun release(serverId: String) {
-        lock.withLock {
+        val cancelledFlight = lock.withLock {
             generations[serverId] = (generations[serverId] ?: 0L) + 1L
             sessions.remove(serverId)
             negotiatedVersions.remove(serverId)
             initFailedUntil.remove(serverId)
+            inFlightInit.remove(serverId)
         }
+        cancelledFlight?.complete(InitFlightOutcome.LeaderCancelled)
         stdioFallback?.release(serverId)
     }
 
@@ -136,8 +141,7 @@ class StreamableHttpMcpClient(
                 ) {
                     is McpOutcome.Failure -> {
                         if (res.error is McpError.ProviderUnavailable || res.error is McpError.Network) {
-                            val until = kotlin.time.TimeSource.Monotonic.markNow() +
-                                kotlin.time.Duration.parse("${INIT_FAIL_COOLDOWN_MS}ms")
+                            val until = kotlin.time.TimeSource.Monotonic.markNow() + INIT_FAIL_COOLDOWN_MS.milliseconds
                             lock.withLock {
                                 if ((generations[server.serverId] ?: 0L) == startGen) {
                                     initFailedUntil[server.serverId] = until
@@ -154,18 +158,24 @@ class StreamableHttpMcpClient(
                         } else {
                             val negotiated = serverVersion ?: PROTOCOL_VERSION
                             val stillCurrent = lock.withLock {
-                                if ((generations[server.serverId] ?: 0L) == startGen) {
-                                    pendingSessionId?.let { sessions[server.serverId] = it }
-                                    negotiatedVersions[server.serverId] = negotiated
-                                    initFailedUntil.remove(server.serverId)
-                                    true
-                                } else {
-                                    false
-                                }
+                                (generations[server.serverId] ?: 0L) == startGen
                             }
                             if (stillCurrent) {
                                 // MCP lifecycle requires sending `notifications/initialized` once initialize succeeds (Issue #27).
-                                sendNotification(server, "notifications/initialized", JsonObject(emptyMap()))
+                                sendNotification(
+                                    server = server,
+                                    method = "notifications/initialized",
+                                    params = JsonObject(emptyMap()),
+                                    sessionIdOverride = pendingSessionId,
+                                    protocolVersionOverride = negotiated,
+                                )
+                                lock.withLock {
+                                    if ((generations[server.serverId] ?: 0L) == startGen) {
+                                        pendingSessionId?.let { sessions[server.serverId] = it }
+                                        negotiatedVersions[server.serverId] = negotiated
+                                        initFailedUntil.remove(server.serverId)
+                                    }
+                                }
                             }
                             McpOutcome.Success(obj)
                         }
@@ -274,18 +284,39 @@ class StreamableHttpMcpClient(
         }
     }
 
-    private suspend fun sendNotification(server: McpServerEndpoint, method: String, params: JsonObject) {
+    private fun HttpRequestBuilder.applySafeExtraHeaders(
+        extraHeaders: Map<String, String>,
+        hasAuthHeader: Boolean,
+    ) {
+        extraHeaders.forEach { (k, v) ->
+            val normalized = k.trim().lowercase()
+            if (normalized.isEmpty()) return@forEach
+            if (normalized in PROTECTED_HEADERS) return@forEach
+            if (hasAuthHeader && normalized == "authorization") return@forEach
+            header(k, v)
+        }
+    }
+
+    private suspend fun sendNotification(
+        server: McpServerEndpoint,
+        method: String,
+        params: JsonObject,
+        sessionIdOverride: String? = null,
+        protocolVersionOverride: String? = null,
+    ) {
         val origin = Origin.parse(server.endpoint) ?: return
         val token = readSecretToken(server)
-        val sessionId = lock.withLock { sessions[server.serverId] }
-        val protocolVersion = lock.withLock { negotiatedVersions[server.serverId] } ?: PROTOCOL_VERSION
+        val sessionId = sessionIdOverride ?: lock.withLock { sessions[server.serverId] }
+        val protocolVersion = protocolVersionOverride
+            ?: lock.withLock { negotiatedVersions[server.serverId] }
+            ?: PROTOCOL_VERSION
         val payload = buildJsonObject {
             put("jsonrpc", "2.0")
             put("method", method)
             put("params", params)
         }.toString()
         val hasAuthHeader = token != null && server.authKind != McpAuthKind.NONE
-        runCatching {
+        try {
             clientFor(origin).preparePost(server.endpoint) {
                 timeout {
                     requestTimeoutMillis = NOTIFY_TIMEOUT_MS
@@ -298,13 +329,13 @@ class StreamableHttpMcpClient(
                 if (hasAuthHeader) {
                     header(HttpHeaders.Authorization, "Bearer $token")
                 }
-                server.extraHeaders.forEach { (k, v) ->
-                    if (k.equals(HttpHeaders.Origin, ignoreCase = true)) return@forEach
-                    if (hasAuthHeader && k.equals(HttpHeaders.Authorization, ignoreCase = true)) return@forEach
-                    header(k, v)
-                }
+                applySafeExtraHeaders(server.extraHeaders, hasAuthHeader)
                 setBody(payload)
             }.execute { /* best-effort 202/204 notification acknowledgement */ }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // best-effort notification
         }
     }
 
@@ -361,11 +392,7 @@ class StreamableHttpMcpClient(
                 if (hasAuthHeader) {
                     header(HttpHeaders.Authorization, "Bearer $token")
                 }
-                server.extraHeaders.forEach { (k, v) ->
-                    if (k.equals(HttpHeaders.Origin, ignoreCase = true)) return@forEach
-                    if (hasAuthHeader && k.equals(HttpHeaders.Authorization, ignoreCase = true)) return@forEach
-                    header(k, v)
-                }
+                applySafeExtraHeaders(server.extraHeaders, hasAuthHeader)
                 setBody(payload)
             }.execute { response ->
                 val responseSessionId = if (stateless == null) response.headers["Mcp-Session-Id"] else null
@@ -379,12 +406,16 @@ class StreamableHttpMcpClient(
                     return@execute McpOutcome.Failure(McpError.Network("session expired"))
                 }
                 if (status !in 200..299) {
-                    val errText = runCatching {
+                    val errText = try {
                         when (val read = readBoundedBody(response, 16_384L)) {
                             is McpOutcome.Success -> read.value.decodeToString().trim().take(500)
                             is McpOutcome.Failure -> ""
                         }
-                    }.getOrDefault("")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        ""
+                    }
                     val detail = if (errText.isNotEmpty()) "MCP HTTP $status: $errText" else "MCP HTTP $status"
                     return@execute if (status == 400 || status == 422) {
                         McpOutcome.Failure(McpError.InvalidRequest(detail))
@@ -393,7 +424,7 @@ class StreamableHttpMcpClient(
                     }
                 }
                 val ct = response.headers[HttpHeaders.ContentType].orEmpty()
-                val bodyJson: JsonObject? = if (ct.contains("text/event-stream", ignoreCase = true)) {
+                val bodyJson: JsonObject = if (ct.contains("text/event-stream", ignoreCase = true)) {
                     when (val sse = readSseJsonRpc(response, reqId, maxResponseBytes)) {
                         is McpOutcome.Failure -> return@execute sse
                         is McpOutcome.Success -> sse.value
@@ -403,10 +434,21 @@ class StreamableHttpMcpClient(
                         is McpOutcome.Failure -> return@execute read
                         is McpOutcome.Success -> read.value
                     }
-                    runCatching { json.parseToJsonElement(rawBytes.decodeToString()) as? JsonObject }.getOrNull()
-                }
-                if (bodyJson == null) {
-                    return@execute McpOutcome.Failure(McpError.Unknown("invalid JSON-RPC response"))
+                    val parsed = runCatching { json.parseToJsonElement(rawBytes.decodeToString()) as? JsonObject }.getOrNull()
+                        ?: return@execute McpOutcome.Failure(McpError.Unknown("invalid JSON-RPC response"))
+                    val hasResult = parsed.containsKey("result")
+                    val hasError = parsed["error"] is JsonObject
+                    if (!hasResult && !hasError) {
+                        return@execute McpOutcome.Failure(McpError.Unknown("invalid JSON-RPC response: missing result and error"))
+                    }
+                    val idElement = parsed["id"]
+                    val idVal = (idElement as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+                    val idMatches = idVal == reqId
+                    val isNullIdError = hasError && (idElement == null || idElement is JsonNull)
+                    if (!idMatches && !isNullIdError) {
+                        return@execute McpOutcome.Failure(McpError.Unknown("mismatched JSON-RPC response id"))
+                    }
+                    parsed
                 }
                 val rpcError = bodyJson["error"] as? JsonObject
                 if (rpcError != null) {
@@ -444,19 +486,24 @@ class StreamableHttpMcpClient(
                 McpOutcome.Success(bodyJson["result"] ?: JsonObject(emptyMap()))
             }
             if (needsReinit) {
-                lock.withLock {
+                val alreadyReinitialized = lock.withLock {
                     if (sessions[server.serverId] == sessionId) {
                         sessions.remove(server.serverId)
+                        false
+                    } else {
+                        sessions[server.serverId] != null
                     }
                 }
-                val reinit = initialize(server)
-                if (reinit is McpOutcome.Failure) {
-                    lock.withLock {
-                        if (sessions[server.serverId] == null) {
-                            negotiatedVersions.remove(server.serverId)
+                if (!alreadyReinitialized) {
+                    val reinit = initialize(server)
+                    if (reinit is McpOutcome.Failure) {
+                        lock.withLock {
+                            if (sessions[server.serverId] == null) {
+                                negotiatedVersions.remove(server.serverId)
+                            }
                         }
+                        return reinit
                     }
-                    return reinit
                 }
                 return rpc(server, method, params, allowReinit = false)
             }
@@ -504,12 +551,12 @@ class StreamableHttpMcpClient(
         response: HttpResponse,
         expectedId: Long,
         maxBytes: Long,
-    ): McpOutcome<JsonObject?> {
+    ): McpOutcome<JsonObject> {
         val channel = response.bodyAsChannel()
         val buf = ByteArray(8 * 1024)
         val lineBuf = Buffer()
         var totalBytes = 0L
-        var fallback: JsonObject? = null
+        var nullIdErrorFallback: JsonObject? = null
         val dataLines = mutableListOf<String>()
 
         fun flushEvent(): JsonObject? {
@@ -517,13 +564,16 @@ class StreamableHttpMcpClient(
             val raw = dataLines.joinToString("\n").trim()
             dataLines.clear()
             val obj = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
-            if (obj.containsKey("result") || obj.containsKey("error")) {
-                val idVal = (obj["id"] as? JsonPrimitive)?.longOrNull
-                if (idVal == expectedId) {
-                    return obj
-                } else {
-                    fallback = obj
-                }
+            val hasResult = obj.containsKey("result")
+            val hasError = obj["error"] is JsonObject
+            if (!hasResult && !hasError) return null
+            val idElement = obj["id"]
+            val idVal = (idElement as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
+            if (idVal == expectedId) {
+                return obj
+            }
+            if (hasError && (idElement == null || idElement is JsonNull)) {
+                nullIdErrorFallback = obj
             }
             return null
         }
@@ -574,8 +624,12 @@ class StreamableHttpMcpClient(
             val matched = processLine(lineBuf.readByteArray().decodeToString())
             if (matched != null) return McpOutcome.Success(matched)
         }
-        val finalMatched = flushEvent()
-        return McpOutcome.Success(finalMatched ?: fallback)
+        val finalMatched = flushEvent() ?: nullIdErrorFallback
+        return if (finalMatched != null) {
+            McpOutcome.Success(finalMatched)
+        } else {
+            McpOutcome.Failure(McpError.Network("SSE stream ended before response for request $expectedId"))
+        }
     }
 
     companion object {
@@ -598,5 +652,17 @@ class StreamableHttpMcpClient(
         private const val INIT_TIMEOUT_MS: Long = 30_000L
         private const val NOTIFY_TIMEOUT_MS: Long = 5_000L
         private const val RPC_TIMEOUT_MS: Long = 90_000L
+        private val PROTECTED_HEADERS: Set<String> = setOf(
+            "origin",
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "content-type",
+            "accept",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "mcp-method",
+            "mcp-name",
+        )
     }
 }

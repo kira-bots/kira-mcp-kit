@@ -17,13 +17,22 @@ import dev.kira.mcp.core.McpToolSpec
 import dev.kira.mcp.core.McpTransportKind
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -31,6 +40,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -48,9 +58,10 @@ class McpClientTest {
                 "/mcp" -> {
                     calls++
                     val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+                    val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
                     when {
                         "\"method\":\"initialize\"" in body -> respond(
-                            """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}""",
+                            """{"jsonrpc":"2.0","id":$reqId,"result":{"protocolVersion":"2025-06-18"}}""",
                             HttpStatusCode.OK,
                             headersOf(
                                 HttpHeaders.ContentType to listOf("application/json"),
@@ -66,22 +77,22 @@ class McpClientTest {
                             respond("session expired", HttpStatusCode.NotFound)
                         }
                         "\"method\":\"tools/list\"" in body && "\"cursor\":\"page-2\"" in body -> respond(
-                            """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"pong","description":"Pong","inputSchema":{"type":"object"}}]}}""",
+                            """{"jsonrpc":"2.0","id":$reqId,"result":{"tools":[{"name":"pong","description":"Pong","inputSchema":{"type":"object"}}]}}""",
                             HttpStatusCode.OK,
                             headersOf(HttpHeaders.ContentType, "application/json"),
                         )
                         "\"method\":\"tools/list\"" in body -> respond(
-                            """{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}}],"nextCursor":"page-2"}}""",
+                            """{"jsonrpc":"2.0","id":$reqId,"result":{"tools":[{"name":"ping","description":"Ping","inputSchema":{"type":"object"}}],"nextCursor":"page-2"}}""",
                             HttpStatusCode.OK,
                             headersOf(HttpHeaders.ContentType, "application/json"),
                         )
                         "\"method\":\"events/poll\"" in body -> respond(
-                            """{"jsonrpc":"2.0","id":3,"result":{"cursor":"c-42","events":[]}}""",
+                            """{"jsonrpc":"2.0","id":$reqId,"result":{"cursor":"c-42","events":[]}}""",
                             HttpStatusCode.OK,
                             headersOf(HttpHeaders.ContentType, "application/json"),
                         )
                         else -> respond(
-                            """{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"pong"}],"isError":false}}""",
+                            """{"jsonrpc":"2.0","id":$reqId,"result":{"content":[{"type":"text","text":"pong"}],"isError":false}}""",
                             HttpStatusCode.OK,
                             headersOf(HttpHeaders.ContentType, "application/json"),
                         )
@@ -314,11 +325,12 @@ class McpClientTest {
         val seen = mutableListOf<Pair<Map<String, String?>, JsonObject>>()
         val mockEngine = MockEngine { req ->
             val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
             val headers = listOf("MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Mcp-Session-Id", "T3-Mode-Limit")
                 .associateWith { req.headers[it] }
             seen += headers to kotlinx.serialization.json.Json.parseToJsonElement(body).jsonObject
             respond(
-                """{"jsonrpc":"2.0","id":1,"result":{"cursor":"boot.1","truncated":false,"hasMore":false,"events":[]}}""",
+                """{"jsonrpc":"2.0","id":$reqId,"result":{"cursor":"boot.1","truncated":false,"hasMore":false,"events":[]}}""",
                 HttpStatusCode.OK,
                 headersOf(HttpHeaders.ContentType to listOf("application/json"), "Mcp-Session-Id" to listOf("ignored")),
             )
@@ -424,13 +436,14 @@ class McpClientTest {
         val mockEngine = MockEngine { req ->
             val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
             val method = Regex("\"method\":\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+            val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
             val json = headersOf(HttpHeaders.ContentType, "application/json")
             when (method) {
                 "initialize" -> {
                     initCount++
                     seenSessionHeaders += req.headers["Mcp-Session-Id"]
                     respond(
-                        """{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}""",
+                        """{"jsonrpc":"2.0","id":$reqId,"result":{"protocolVersion":"2025-11-25"}}""",
                         HttpStatusCode.OK,
                         headersOf(
                             HttpHeaders.ContentType to listOf("application/json"),
@@ -441,7 +454,7 @@ class McpClientTest {
                 "notifications/initialized" -> respond("", HttpStatusCode.Accepted)
                 else -> {
                     seenSessionHeaders += req.headers["Mcp-Session-Id"]
-                    respond("""{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}""", HttpStatusCode.OK, json)
+                    respond("""{"jsonrpc":"2.0","id":$reqId,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}""", HttpStatusCode.OK, json)
                 }
             }
         }
@@ -657,6 +670,215 @@ class McpClientTest {
         assertEquals(listOf<String?>(null, null), initSeenSessionHeaders, "initialize must never send Mcp-Session-Id")
         assertEquals("good-sess", toolsSeenSessionHeader)
         assertEquals(listOf("sse_tool"), tools.map { it.name })
+        broker.close()
+    }
+
+    @Test fun extraHeadersCannotOverrideOrDuplicateProtectedProtocolHeaders() = runTest {
+        val observedRequests = mutableListOf<Triple<String, io.ktor.http.Headers, ContentType?>>()
+        val mockEngine = MockEngine { req ->
+            val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            val method = Regex("\"method\":\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+            val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
+            observedRequests += Triple(method, req.headers, req.body.contentType)
+            when (method) {
+                "initialize" -> respond(
+                    """{"jsonrpc":"2.0","id":$reqId,"result":{"protocolVersion":"2025-06-18"}}""",
+                    HttpStatusCode.OK,
+                    headersOf(
+                        HttpHeaders.ContentType to listOf("application/json"),
+                        "Mcp-Session-Id" to listOf("real-sess"),
+                    ),
+                )
+                "notifications/initialized" -> respond("", HttpStatusCode.Accepted)
+                else -> respond(
+                    """{"jsonrpc":"2.0","id":$reqId,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}""",
+                    HttpStatusCode.OK,
+                    headersOf(HttpHeaders.ContentType, "application/json"),
+                )
+            }
+        }
+        val policy = DestinationPolicy(
+            listOf(AllowedDestination(Origin("https", "mcp.example.com", 443), setOf(EgressPurpose.MCP), label = "MCP Test")),
+        )
+        val broker = EgressBroker(policy, EgressLogSink { }, engines = EngineFactory { mockEngine })
+        val secrets = InMemorySecretStore().apply { put(SecretRef("mcp/s-hdr"), "real-tok".encodeToByteArray()) }
+        val client = StreamableHttpMcpClient(broker, secrets)
+        val server = McpServerEndpoint(
+            serverId = "s-hdr",
+            transport = McpTransportKind.HTTP,
+            endpoint = "https://mcp.example.com/mcp",
+            authKind = McpAuthKind.HEADER,
+            secretRef = SecretRef("mcp/s-hdr"),
+            extraHeaders = mapOf(
+                "Mcp-Session-Id" to "spoofed-sess",
+                "mcp-session-id" to "spoofed-sess-2",
+                "MCP-Protocol-Version" to "1999-01-01",
+                "Host" to "evil.example.com",
+                "Content-Type" to "text/plain",
+                "Accept" to "text/plain",
+                "Origin" to "https://evil.example.com",
+                "Content-Length" to "9999",
+                "Transfer-Encoding" to "chunked",
+                "Mcp-Method" to "spoofed",
+                "Mcp-Name" to "spoofed",
+                "Authorization" to "Bearer spoofed-tok",
+                "X-Custom-Header" to "allowed-value",
+            ),
+        )
+
+        val tools = assertIs<McpOutcome.Success<List<McpToolSpec>>>(client.listTools(server)).value
+        assertEquals(listOf("echo"), tools.map { it.name })
+        assertEquals(listOf("initialize", "notifications/initialized", "tools/list"), observedRequests.map { it.first })
+
+        for ((method, headers, bodyContentType) in observedRequests) {
+            val expectedSession = if (method == "initialize") null else listOf("real-sess")
+            val expectedVersion = if (method == "initialize") listOf("2025-11-25") else listOf("2025-06-18")
+            assertEquals(expectedSession, headers.getAll("Mcp-Session-Id"), "Mcp-Session-Id leaked on $method")
+            assertEquals(expectedVersion, headers.getAll("MCP-Protocol-Version"), "MCP-Protocol-Version leaked on $method")
+            assertFalse(headers.getAll(HttpHeaders.Host).orEmpty().contains("evil.example.com"), "Host header smuggled on $method")
+            assertNull(headers[HttpHeaders.Origin], "Origin header must not be smuggled on $method")
+            assertFalse(headers.getAll(HttpHeaders.ContentType).orEmpty().any { "text/plain" in it }, "Content-Type smuggled on $method")
+            assertTrue(
+                bodyContentType?.match(ContentType.Application.Json) == true,
+                "Body Content-Type must match application/json on $method (got $bodyContentType)",
+            )
+            assertFalse(headers.getAll(HttpHeaders.ContentLength).orEmpty().contains("9999"), "Content-Length smuggled on $method")
+            assertNull(headers[HttpHeaders.TransferEncoding], "Transfer-Encoding header must not be smuggled on $method")
+            assertNull(headers["Mcp-Method"], "Mcp-Method header must not be smuggled on $method")
+            assertNull(headers["Mcp-Name"], "Mcp-Name header must not be smuggled on $method")
+            assertEquals(listOf("application/json, text/event-stream"), headers.getAll(HttpHeaders.Accept), "Accept duplicated on $method")
+            assertEquals(listOf("Bearer real-tok"), headers.getAll(HttpHeaders.Authorization), "Authorization duplicated on $method")
+            assertEquals("allowed-value", headers["X-Custom-Header"], "Safe custom header must be preserved on $method")
+        }
+        broker.close()
+    }
+
+    @Test fun mismatchedJsonRpcResponseIdIsRejectedInBothSseAndJsonResponses() = runTest {
+        var mode = "sse-mismatch"
+        val mockEngine = MockEngine { req ->
+            val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            val method = Regex("\"method\":\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+            val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
+            when (method) {
+                "initialize" -> respond(
+                    """{"jsonrpc":"2.0","id":$reqId,"result":{"protocolVersion":"2025-11-25"}}""",
+                    HttpStatusCode.OK,
+                    headersOf(
+                        HttpHeaders.ContentType to listOf("application/json"),
+                        "Mcp-Session-Id" to listOf("sess-id"),
+                    ),
+                )
+                "notifications/initialized" -> respond("", HttpStatusCode.Accepted)
+                else -> when (mode) {
+                    "sse-mismatch" -> respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":${reqId + 99},\"result\":{\"tools\":[{\"name\":\"wrong\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "text/event-stream"),
+                    )
+                    "sse-null-error" -> respond(
+                        "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}\n\n",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "text/event-stream"),
+                    )
+                    "json-mismatch" -> respond(
+                        """{"jsonrpc":"2.0","id":${reqId + 99},"result":{"content":[{"type":"text","text":"wrong"}]}}""",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                    else -> respond(
+                        """{"jsonrpc":"2.0","id":$reqId}""",
+                        HttpStatusCode.OK,
+                        headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                }
+            }
+        }
+        val policy = DestinationPolicy(
+            listOf(AllowedDestination(Origin("https", "mcp.example.com", 443), setOf(EgressPurpose.MCP), label = "MCP Test")),
+        )
+        val broker = EgressBroker(policy, EgressLogSink { }, engines = EngineFactory { mockEngine })
+        val client = StreamableHttpMcpClient(broker, InMemorySecretStore())
+        val server = McpServerEndpoint("s-id", McpTransportKind.HTTP, "https://mcp.example.com/mcp", McpAuthKind.NONE, null)
+
+        // SSE stream ending with only a mismatched-id result must fail, never return the wrong response.
+        mode = "sse-mismatch"
+        val sseMismatch = assertIs<McpOutcome.Failure>(client.listTools(server))
+        assertIs<McpError.Network>(sseMismatch.error)
+
+        // SSE stream with a null-id JSON-RPC error object is still surfaced as the protocol error.
+        mode = "sse-null-error"
+        val sseNullErr = assertIs<McpOutcome.Failure>(client.listTools(server))
+        assertIs<McpError.InvalidRequest>(sseNullErr.error)
+
+        // Non-SSE JSON response with a mismatched id must fail.
+        mode = "json-mismatch"
+        assertIs<McpOutcome.Failure>(client.callTool(server, "echo", JsonObject(emptyMap())))
+
+        // Non-SSE JSON response missing both result and error must fail.
+        mode = "json-empty"
+        assertIs<McpOutcome.Failure>(client.callTool(server, "echo", JsonObject(emptyMap())))
+        broker.close()
+    }
+
+    @Test fun cancellationDuringSendNotificationAndErrorBodyReadIsNotSwallowed() = runTest {
+        val notifyStarted = CompletableDeferred<Unit>()
+        val notifyGate = CompletableDeferred<Unit>()
+        val errorStarted = CompletableDeferred<Unit>()
+        val errorChannel = ByteChannel(autoFlush = true)
+        val mockEngine = MockEngine { req ->
+            val body = (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            val method = Regex("\"method\":\"([^\"]+)\"").find(body)?.groupValues?.get(1).orEmpty()
+            val reqId = Regex("\"id\":(\\d+)").find(body)?.groupValues?.get(1)?.toLong() ?: 1L
+            when (method) {
+                "initialize" -> respond(
+                    """{"jsonrpc":"2.0","id":$reqId,"result":{"protocolVersion":"2025-11-25"}}""",
+                    HttpStatusCode.OK,
+                    headersOf(
+                        HttpHeaders.ContentType to listOf("application/json"),
+                        "Mcp-Session-Id" to listOf("sess-cancel"),
+                    ),
+                )
+                "notifications/initialized" -> {
+                    notifyStarted.complete(Unit)
+                    notifyGate.await()
+                    respond("", HttpStatusCode.Accepted)
+                }
+                else -> {
+                    errorStarted.complete(Unit)
+                    respond(errorChannel, HttpStatusCode.InternalServerError)
+                }
+            }
+        }
+        val policy = DestinationPolicy(
+            listOf(AllowedDestination(Origin("https", "mcp.example.com", 443), setOf(EgressPurpose.MCP), label = "MCP Test")),
+        )
+        val broker = EgressBroker(policy, EgressLogSink { }, engines = EngineFactory { mockEngine })
+        val client = StreamableHttpMcpClient(broker, InMemorySecretStore())
+        val server = McpServerEndpoint("s-cancel", McpTransportKind.HTTP, "https://mcp.example.com/mcp", McpAuthKind.NONE, null)
+
+        var initReturned = false
+        val initJob = launch {
+            client.initialize(server)
+            initReturned = true
+        }
+        notifyStarted.await()
+        initJob.cancelAndJoin()
+        assertTrue(initJob.isCancelled)
+        assertFalse(initReturned, "initialize() must propagate CancellationException from sendNotification()")
+
+        var errReturned = false
+        val errJob = launch {
+            client.callStateless(server, "tools/list", JsonObject(emptyMap()))
+            errReturned = true
+        }
+        errorStarted.await()
+        withContext(Dispatchers.Default) { delay(20) }
+        repeat(5) { yield() }
+        errJob.cancelAndJoin()
+        assertTrue(errJob.isCancelled)
+        assertFalse(errReturned, "rpc() must propagate CancellationException from readBoundedBody()")
+
+        errorChannel.cancel(null)
         broker.close()
     }
 }

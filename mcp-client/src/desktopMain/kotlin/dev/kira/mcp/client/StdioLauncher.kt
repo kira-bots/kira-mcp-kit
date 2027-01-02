@@ -8,20 +8,45 @@ import java.io.File
  * user-explicitly-entered variables are passed — inherited shell secrets (`OPENAI_API_KEY`, etc.) are stripped.
  */
 object StdioLauncher {
-    private val SAFE_INHERITED_VARS = setOf("PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR")
-    private val BLOCKED_LINKER_PREFIXES = listOf("LD_", "DYLD_")
+    private val SAFE_INHERITED_VARS_UPPER = setOf(
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "TMPDIR",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "PATHEXT",
+    )
+    private val BLOCKED_EXPLICIT_PREFIXES = listOf("LD_", "DYLD_")
+    private val BLOCKED_EXPLICIT_VARS = setOf(
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "GCONV_PATH",
+    )
 
     fun buildScrubbedEnvironment(
         parentEnv: Map<String, String> = System.getenv(),
         explicitEnv: Map<String, String> = emptyMap(),
     ): Map<String, String> {
         val scrubbed = linkedMapOf<String, String>()
-        for (key in SAFE_INHERITED_VARS) {
-            parentEnv[key]?.let { scrubbed[key] = it }
+        for ((key, value) in parentEnv) {
+            if (key.uppercase() in SAFE_INHERITED_VARS_UPPER) {
+                scrubbed[key] = value
+            }
         }
         for ((k, v) in explicitEnv) {
             val upper = k.uppercase()
-            if (BLOCKED_LINKER_PREFIXES.none { upper.startsWith(it) }) {
+            if (upper !in BLOCKED_EXPLICIT_VARS && BLOCKED_EXPLICIT_PREFIXES.none { upper.startsWith(it) }) {
                 scrubbed[k] = v
             }
         }

@@ -37,4 +37,48 @@ class StdioLauncherTest {
         assertFalse("dyld_print_to_file" in env)
         assertTrue("HOME" in env)
     }
+
+    @Test fun blocksInterpreterInjectionVarsAndPreservesWindowsEssentialEnvVars() {
+        val fakeWindowsParent = mapOf(
+            "Path" to "C:\\Windows\\System32",
+            "SystemRoot" to "C:\\Windows",
+            "WINDIR" to "C:\\Windows",
+            "COMSPEC" to "C:\\Windows\\System32\\cmd.exe",
+            "USERPROFILE" to "C:\\Users\\tester",
+            "TEMP" to "C:\\Temp",
+            "TMP" to "C:\\Temp",
+            "PATHEXT" to ".COM;.EXE;.BAT;.CMD",
+            "OPENAI_API_KEY" to "super-secret-should-not-leak",
+        )
+        val env = StdioLauncher.buildScrubbedEnvironment(
+            parentEnv = fakeWindowsParent,
+            explicitEnv = mapOf(
+                "MCP_WORKSPACE" to "C:\\work",
+                "BASH_ENV" to "/tmp/evil.sh",
+                "bash_env" to "/tmp/evil2.sh",
+                "IFS" to "/",
+                "NODE_OPTIONS" to "--require=/tmp/evil.js",
+                "node_options" to "--inspect",
+                "PYTHONSTARTUP" to "/tmp/evil.py",
+                "pythonstartup" to "/tmp/evil2.py",
+            ),
+        )
+        assertEquals("C:\\Windows\\System32", env["Path"])
+        assertEquals("C:\\Windows", env["SystemRoot"])
+        assertEquals("C:\\Windows", env["WINDIR"])
+        assertEquals("C:\\Windows\\System32\\cmd.exe", env["COMSPEC"])
+        assertEquals("C:\\Users\\tester", env["USERPROFILE"])
+        assertEquals("C:\\Temp", env["TEMP"])
+        assertEquals("C:\\Temp", env["TMP"])
+        assertEquals(".COM;.EXE;.BAT;.CMD", env["PATHEXT"])
+        assertEquals("C:\\work", env["MCP_WORKSPACE"])
+        assertFalse("OPENAI_API_KEY" in env)
+        assertFalse("BASH_ENV" in env)
+        assertFalse("bash_env" in env)
+        assertFalse("IFS" in env)
+        assertFalse("NODE_OPTIONS" in env)
+        assertFalse("node_options" in env)
+        assertFalse("PYTHONSTARTUP" in env)
+        assertFalse("pythonstartup" in env)
+    }
 }
